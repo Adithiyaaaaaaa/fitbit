@@ -23,7 +23,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.*
 import androidx.core.view.WindowCompat
-import org.json.JSONArray
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.*
+import android.net.Uri
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.delay
@@ -40,7 +43,6 @@ val glyphs=listOf(Icons.Rounded.Dashboard, Icons.Rounded.FitnessCenter, Icons.Ro
 val modes=listOf("Weights","Calisthenics","Skipping","HIIT","Rest","Meal","Weight")
 val classes=listOf("Hybrid Warrior","Titan","Ranger","Monk","Assassin")
 data class Log(val day:String,val mode:Int,val name:String,val a:Double,val b:Int){
-    fun pack()=JSONArray().put(day).put(mode).put(name).put(a).put(b)
     fun detail()=when(mode){
         0,1->"$a kg × $b"
         2->"$b jumps"
@@ -49,12 +51,6 @@ data class Log(val day:String,val mode:Int,val name:String,val a:Double,val b:In
         5->"${a.toInt()} kcal · $b g protein"
         else->"$a kg"
     }
-}
-fun decode(raw:String):List<Log>{
-    val arr=JSONArray(raw)
-    return List(arr.length()){i->with(arr.getJSONArray(i)){
-        Log(getString(0),getInt(1),getString(2),getDouble(3),getInt(4))
-    }}
 }
 fun score(rows:List<Log>)=rows.groupBy{it.day}.values.sumOf{day->
     (if(day.any{it.mode<=4}) 60 else 0)+(if(day.any{it.mode==5}) 30 else 0)+(if(day.any{it.mode==6}) 10 else 0)
@@ -141,31 +137,91 @@ class MainActivity:ComponentActivity(){
 @Composable fun Pulse(prefs:android.content.SharedPreferences){
  var tab by rememberSaveable{mutableIntStateOf(0)}
  var kind by rememberSaveable{mutableIntStateOf(-1)}
- var logs by remember{mutableStateOf(decode(prefs.getString("logs","[]")!!))}
- var hero by remember{mutableIntStateOf(prefs.getInt("class",0))}
- var interval by rememberSaveable{mutableLongStateOf(0)}
+ val context=LocalContext.current
+ val store=remember{Store.get(context)}
+ val scope=rememberCoroutineScope()
+ var snap by remember{mutableStateOf(Summary())}
+ var revision by remember{mutableIntStateOf(0)}
+ var offset by rememberSaveable{mutableIntStateOf(0)}
+ var trash by rememberSaveable{mutableStateOf(false)}
+ var busy by remember{mutableStateOf(false)}
+ var failed by remember{mutableStateOf(false)}
+ var issue by remember{mutableStateOf("")}
+ var quiet by remember{mutableStateOf(prefs.getBoolean("quiet",false))}
+ var lastBackup by remember{mutableStateOf(prefs.getString("backup",null))}
+ var hero by remember{mutableIntStateOf(prefs.getInt("class",0).coerceIn(classes.indices))}
+ var interval by remember{mutableLongStateOf(prefs.getLong("interval",0L))}
  var fast by remember{mutableLongStateOf(prefs.getLong("fast",0))}
  var now by remember{mutableLongStateOf(System.currentTimeMillis())}
  var message by remember{mutableStateOf("")}
- LaunchedEffect(Unit){while(true){delay(1000);now=System.currentTimeMillis()}}
- LaunchedEffect(message){if(message!=""){delay(2300);message=""}}
+ val ticking=(tab==1 && interval>0 && now-interval<240000) || (tab==2 && fast>0)
+ LaunchedEffect(ticking,tab){while(true){now=System.currentTimeMillis();delay(if(ticking) 500L else 30000L)}}
+ LaunchedEffect(message){if(message!=""){delay(3200);message=""}}
  val day=remember(now/1000){LocalDate.now()}
- val today=remember(day,logs){logs.filter{it.day==day.toString()}}
- val xp=remember(logs){score(logs)}
- val level=1+xp/200
- fun update(rows:List<Log>){
-    prefs.edit().putString("logs",JSONArray(rows.map{it.pack()}).toString()).apply()
-    logs=rows
+ val view=if(tab==3 && trash)5 else tab
+ LaunchedEffect(day,view,revision,offset){
+    try{
+        val data=withContext(journalIO){
+            store.migrate()
+            store.summary(day.toString(),view,offset)
+        }
+        snap=data
+        if(data.entries.isEmpty() && offset>0)offset=0
+        failed=false
+    }catch(e:CancellationException){throw e}
+    catch(e:Exception){failed=true}
  }
- val meals=today.filter{it.mode==5}
- val kcal=meals.sumOf{it.a.toInt()}
- val protein=meals.sumOf{it.b}
- val weights=logs.filter{it.mode==6}
- BackHandler(tab!=0 && kind<0){tab=0}
+ val xp=snap.xp
+ val level=1+xp/200
+ fun runJob(work:()->String){
+    if(busy)return
+    busy=true
+    scope.launch{
+       try{
+          message=withContext(journalIO){work()}
+          lastBackup=prefs.getString("backup",null)
+          kind=-1
+          offset=0
+          revision++
+       }catch(e:CancellationException){throw e}
+       catch(e:Exception){issue="Operation failed. Check available space, file access and backup integrity. Keep your original files and try again."}
+       finally{busy=false}
+    }
+ }
+ val backup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")){uri->
+    if(uri!=null)runJob{
+        val n=store.export(uri,false)
+        prefs.edit().putString("backup",LocalDate.now().toString()).commit()
+        "Verified $n entries"
+    }
+ }
+ val csv=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")){uri->
+    if(uri!=null)runJob{"Exported ${store.export(uri,true)} entries"}
+ }
+ var pending by rememberSaveable{mutableStateOf<String?>(null)}
+ val restore=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->pending=uri?.toString()}
+ if(pending!=null)AlertDialog(onDismissRequest={pending=null},title={Title("Merge backup?")},text={Note("New entries will be added. Existing entries and your bin stay unchanged. Only use your own FreeFit backup.")},
+    confirmButton={TextButton({val uri=Uri.parse(pending!!);pending=null;runJob{"Added ${store.restore(uri)} entries"}}){Text("Merge")}},
+    dismissButton={TextButton({pending=null}){Text("Cancel")}})
+ if(issue!="")AlertDialog(onDismissRequest={issue=""},text={Note(issue)},confirmButton={TextButton({issue=""}){Text("OK")}})
+ if(failed || snap.day.isEmpty()){
+    Box(Modifier.fillMaxSize().background(ink).systemBarsPadding().padding(24.dp),contentAlignment=Alignment.Center){
+        if(failed)Tile{
+            Title("Journal unavailable")
+            Note("Your files have been kept. Check free storage before retrying. Do not uninstall or clear app data.")
+            Action("Retry"){failed=false;revision++}
+        }else CircularProgressIndicator()
+    }
+    return
+ }
+ val kcal=snap.kcal
+ val protein=snap.protein
+ val weights=snap.weights
+ BackHandler(tab!=0 && kind<0){tab=0;offset=0;trash=false}
  Scaffold(containerColor=ink,bottomBar={
     NavigationBar(containerColor=panel,tonalElevation=0.dp){
         tabs.forEachIndexed{i,label->
-            NavigationBarItem(selected=tab==i,onClick={tab=i},icon={
+            NavigationBarItem(selected=tab==i,onClick={offset=0;trash=false;tab=i},icon={
                 val z by animateFloatAsState(if(tab==i)1.12f else .94f,label="selected")
                 Icon(glyphs[i],null,Modifier.scale(z))
             },label={Text(label)},colors=NavigationBarItemDefaults.colors(indicatorColor=Color(0xff353051),selectedIconColor=mint,selectedTextColor=mint))
@@ -190,7 +246,7 @@ class MainActivity:ComponentActivity(){
                     Title(classes[hero],22)
                     Note("${xp%200} / 200 XP",Color.White)
                 }
-                Crest(rank(level),Modifier.size(138.dp))
+                if(!quiet)Crest(rank(level),Modifier.size(138.dp)) else Title(rank(level),48,mint)
             }
             Meter(xp%200/200f)
         }
@@ -206,7 +262,7 @@ class MainActivity:ComponentActivity(){
             }
         }
         Title("Daily quests",21)
-        val done=listOf(today.any{it.mode<=4},meals.isNotEmpty(),today.any{it.mode==6})
+        val done=snap.done
         Tile{
             Meter(done.count{it}/3f)
             listOf("Train or recover","Log a meal","Weigh in").forEachIndexed{i,label->
@@ -220,7 +276,7 @@ class MainActivity:ComponentActivity(){
         Action("Open training room   →",Modifier.fillMaxWidth()){tab=1}
       }
       1->{
-        Intervals(now,interval,{interval=it}){kind=3}
+        Intervals(now,interval,{interval=it;prefs.edit().putLong("interval",it).apply()}){kind=3}
         Title("Log a session",21)
         modes.take(5).forEachIndexed{i,s->
             Row(Modifier.fillMaxWidth().background(panel,round).clickable{kind=i}.padding(18.dp),verticalAlignment=Alignment.CenterVertically){
@@ -250,10 +306,30 @@ class MainActivity:ComponentActivity(){
         }
       }
       3->{
-        Chart(weights.groupBy{it.day}.values.map{it.last()}.takeLast(30))
+        Chart(weights)
+        Tile{
+            Tag("Your data  /  offline")
+            Title("Back up your journal",20)
+            Note("Last verified export · ${lastBackup?:"None"}")
+            Note("Includes active entries only. Keep a copy outside your phone in a private location. Files are unencrypted.")
+            Action("Save verified backup",Modifier.fillMaxWidth()){backup.launch("Pulse-$day-$now.pulse")}
+            Row{
+                TextButton({restore.launch(arrayOf("*/*"))}){Text("Restore backup")}
+                TextButton({csv.launch("Pulse-$day.csv")}){Text("Export CSV")}
+            }
+            Note("CSV is for spreadsheets. Use the .pulse file to restore.")
+        }
         Action("Add weigh-in",Modifier.fillMaxWidth()){kind=6}
       }
       4->{
+        Tile{
+            Tag("Device settings")
+            Row(verticalAlignment=Alignment.CenterVertically){
+                Text("Static rank badge",Modifier.weight(1f))
+                Switch(quiet,{quiet=it;prefs.edit().putBoolean("quiet",it).apply()})
+            }
+            Note("Keep the badge still to reduce animation and battery use.")
+        }
         Tag("Choose your class")
         classes.forEachIndexed{i,s->
             Row(Modifier.fillMaxWidth().background(if(i==hero)Color(0xff30294c) else panel,round).clickable{hero=i;prefs.edit().putInt("class",i).apply()}.padding(17.dp)){
@@ -268,17 +344,23 @@ class MainActivity:ComponentActivity(){
       }
     }
     if(page in 1..3){
-        Title(if(page==3)"Progress sheet" else "Today's log",20)
-        val entries=logs.withIndex().filter{(_,l)->page==3 || (l.day==day.toString() && if(page==1)l.mode<=4 else l.mode==5)}.reversed()
-        if(entries.isEmpty())Note("Your entries will appear here.")
-        var count by remember{mutableIntStateOf(20)}
-        entries.take(count).forEach{(i,l)->
-            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                Column(Modifier.weight(1f)){Tag(l.day,lilac);Title(l.name,17);Note(l.detail())}
-                IconButton({update(logs.filterIndexed{j,_->i!=j});message="Entry removed"}){Icon(Icons.Rounded.DeleteOutline,"Remove entry",tint=muted)}
+        if(page==3)TextButton({trash=!trash;offset=0}){Text(if(trash)"Back to journal" else "Open recycle bin")}
+        Title(if(page==3)if(trash)"Recycle bin" else "Progress sheet" else "Today's log",20)
+        if(snap.view==view && snap.offset==offset && page==tab){
+            val entries=snap.entries
+            if(entries.isEmpty())Note(if(trash)"No removed entries." else "Your entries will appear here.")
+            entries.take(20).forEach{(id,l)->
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                    Column(Modifier.weight(1f)){Tag(l.day,lilac);Title(l.name,17);Note(l.detail())}
+                    if(trash)TextButton({runJob{store.hide(id,false);"Restored"}}){Text("Restore")}
+                    else IconButton({runJob{store.hide(id,true);"Moved to Trends · Recycle bin"}}){Icon(Icons.Rounded.DeleteOutline,"Move to bin",tint=muted)}
+                }
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+                if(offset>0)TextButton({offset-=20}){Text("Newer")}
+                if(entries.size>20)TextButton({offset+=20}){Text("Older")}
             }
         }
-        if(entries.size>count)TextButton({count+=20}){Text("Show more")}
     }
     Spacer(Modifier.height(12.dp))
  }
@@ -289,11 +371,14 @@ class MainActivity:ComponentActivity(){
  }
  }
  if(kind>=0)Entry(kind,{kind=-1}){l->
-    val rows=logs+l
-    val gain=score(rows)-xp
-    message=when{(xp+gain)/200>=level->"Level up!  LV ${level+1}";gain>0->"Quest complete   +$gain XP";else->"Saved to your log"}
-    update(rows);kind=-1
+    runJob{
+        val before=store.summary(l.day,0,0).xp
+        store.save(l)
+        val after=store.summary(l.day,0,0).xp
+        when{after/200>before/200->"Level up!  LV ${after/200+1}";after>before->"Quest complete   +${after-before} XP";else->"Saved to your log"}
+    }
  }
+ if(busy)AlertDialog(onDismissRequest={},confirmButton={},text={Row(verticalAlignment=Alignment.CenterVertically){CircularProgressIndicator();Spacer(Modifier.width(16.dp));Note("Updating journal…")}})
 }
 
 @Composable fun Entry(kind:Int,close:()->Unit,save:(Log)->Unit){

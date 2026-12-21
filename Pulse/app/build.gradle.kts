@@ -14,8 +14,8 @@ android {
         applicationId = "com.freefit.pulse"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -25,10 +25,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            if (project.hasProperty("personalBuild")) signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
+                getDefaultProguardFile("proguard-android-optimize.txt")
+                
             )
         }
     }
@@ -71,3 +73,5 @@ dependencies {
 }
 dependencies { implementation("androidx.annotation:annotation:1.7.1") }
 dependencies { testImplementation(libs.junit) }
+
+dependencies { testImplementation("org.xerial:sqlite-jdbc:3.41.2.2") }
