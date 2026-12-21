@@ -46,7 +46,9 @@ object Schema {
 }
 data class Summary(val xp:Int=0,val done:List<Boolean> = listOf(false,false,false),
     val kcal:Long=0,val protein:Long=0,val weights:List<Log> = emptyList(),
-    val entries:List<Record> = emptyList(),val day:String="",val view:Int=0,val offset:Int=0)
+    val entries:List<Record> = emptyList(),val day:String="",val view:Int=0,val offset:Int=0,
+    val energy:List<Long> = List(7){0L},val habits:List<Boolean> = List(28){false},
+    val lifts:List<Pair<String,Double>> = emptyList())
 
 private fun Cursor.record()=Record(getString(0),Log(getString(1),getInt(2),getString(3),getDouble(4),getInt(5)))
 private fun <T> SQLiteDatabase.atomic(body:()->T):T{
@@ -104,7 +106,21 @@ class Store private constructor(private val app:Context):SQLiteOpenHelper(
         if(view in 1..3 || view==5)db.rawQuery(Schema.page(view,offset),if(view in 1..2)arrayOf(day) else null).use{
             while(it.moveToNext())rows.add(it.record())
         }
-        return Summary(xp,List(3){totals[it]>0},totals[3],totals[4],weights,rows,day,view,offset)
+        val end=java.time.LocalDate.parse(day)
+        val energy=MutableList(7){0L}
+        val habits=MutableList(28){false}
+        db.rawQuery("SELECT day,kcal,train+meal+weigh FROM daily WHERE day BETWEEN ? AND ?",arrayOf(end.minusDays(27).toString(),day)).use{
+            while(it.moveToNext()){
+                val pos=(end.toEpochDay()-java.time.LocalDate.parse(it.getString(0)).toEpochDay()).toInt()
+                habits[27-pos]=it.getLong(2)>0
+                if(pos<7)energy[6-pos]=it.getLong(1)
+            }
+        }
+        val lifts=mutableListOf<Pair<String,Double>>()
+        if(view==3)db.rawQuery("SELECT name,max(a) FROM journal WHERE hidden=0 AND mode=0 GROUP BY name COLLATE NOCASE ORDER BY max(seq) DESC LIMIT 12",null).use{
+            while(it.moveToNext())lifts.add(it.getString(0) to it.getDouble(1))
+        }
+        return Summary(xp,List(3){totals[it]>0},totals[3],totals[4],weights,rows,day,view,offset,energy,habits,lifts)
     }
     fun export(uri:Uri,csv:Boolean):Int{
         val resolver=app.contentResolver
